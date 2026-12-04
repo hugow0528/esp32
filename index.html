@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="zh-HK">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CYD 藍牙中英雙語顯示控制器</title>
+  <style>
+    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "PingFang HK", "Microsoft JhengHei", sans-serif; }
+    body { background: #f4f6f9; color: #1f2937; margin: 0; padding: 20px; display: flex; justify-content: center; }
+    .card { background: #ffffff; max-width: 480px; width: 100%; border-radius: 16px; padding: 24px; box-shadow: 0 8px 24px rgba(0,0,0,0.08); }
+    h1 { font-size: 20px; margin: 0 0 6px; color: #111827; }
+    p.sub { font-size: 13px; color: #6b7280; margin: 0 0 18px; }
+    .status { display: flex; align-items: center; justify-content: space-between; background: #f9fafb; padding: 12px 14px; border-radius: 10px; border: 1px solid #e5e7eb; margin-bottom: 16px; }
+    .badge { font-size: 13px; font-weight: 600; color: #d97706; }
+    .badge.connected { color: #059669; }
+    button { border: none; border-radius: 10px; padding: 10px 16px; font-size: 14px; font-weight: 600; cursor: pointer; transition: 0.2s; }
+    .btn-ble { background: #2563eb; color: #fff; }
+    .btn-ble:hover { background: #1d4ed8; }
+    .btn-send { background: #10b981; color: #fff; width: 100%; padding: 14px; font-size: 16px; margin-top: 14px; }
+    .btn-send:disabled { background: #9ca3af; cursor: not-allowed; }
+    label { display: block; font-size: 13px; font-weight: 600; margin: 12px 0 6px; }
+    textarea { width: 100%; height: 90px; border: 1px solid #d1d5db; border-radius: 10px; padding: 10px; font-size: 15px; resize: none; }
+    .row { display: flex; gap: 10px; align-items: center; }
+    .row > div { flex: 1; }
+    select, input[type="range"] { width: 100%; padding: 8px; border-radius: 8px; border: 1px solid #d1d5db; }
+    .preview-box { background: #000; border-radius: 10px; padding: 10px; display: flex; justify-content: center; align-items: center; margin-top: 6px; }
+    canvas { width: 320px; height: 160px; image-rendering: pixelated; border: 1px solid #374151; }
+    .tip { font-size: 12px; color: #6b7280; margin-top: 14px; line-height: 1.5; background: #eff6ff; padding: 10px; border-radius: 8px; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>CYD 藍牙文字顯示器</h1>
+    <p class="sub">支援繁體中文 + 英文同時顯示，傳送後可直接喺 CYD 螢幕調大小</p>
+
+    <div class="status">
+      <span id="bleStatus" class="badge">● 尚未連接藍牙</span>
+      <button id="connectBtn" class="btn-ble" onclick="connectBLE()">連接 CYD 藍牙</button>
+    </div>
+
+    <label for="textInput">輸入中英文顯示內容（支援換行）：</label>
+    <textarea id="textInput" oninput="updatePreview()">Hello Hugo!
+今日繼續溫習 DSE 💪</textarea>
+
+    <div class="row">
+      <div>
+        <label for="fontSize">排版基礎字級：<span id="fontSizeVal">18</span>px</label>
+        <input type="range" id="fontSize" min="12" max="28" value="18" oninput="updatePreview()" />
+      </div>
+      <div>
+        <label for="colorSelect">螢幕文字顏色：</label>
+        <select id="colorSelect" onchange="updatePreview()">
+          <option value="0xFFFF|#FFFFFF">純白色 (White)</option>
+          <option value="0xFFE0|#FFFF00">亮黃色 (Yellow)</option>
+          <option value="0x07FF|#00FFFF">青藍色 (Cyan)</option>
+          <option value="0x07E0|#00FF00">螢光綠 (Green)</option>
+          <option value="0xF81F|#FF00FF">洋紅色 (Magenta)</option>
+        </select>
+      </div>
+    </div>
+
+    <label>CYD 螢幕即時預覽（160×80 點陣）：</label>
+    <div class="preview-box">
+      <canvas id="previewCanvas" width="160" height="80"></canvas>
+    </div>
+
+    <button id="sendBtn" class="btn-send" onclick="sendToCYD()" disabled>傳送到 CYD 螢幕</button>
+
+    <div class="tip">
+      💡 <b>使用貼士：</b><br>
+      • <b>Android / 電腦：</b>直接用 Chrome 瀏覽器開啟此網頁連接。<br>
+      • <b>iPad / iPhone：</b>請喺 App Store 下載免費瀏覽器 <b>Bluefy</b> 開啟此網頁即可支援藍牙連線。<br>
+      • 傳送後，直接點擊 CYD 螢幕底部 <b>S / M / L</b> 即可隨時放大縮細！
+    </div>
+  </div>
+
+  <script>
+    const SERVICE_UUID = "4fafc201-1fb5-459e-8fcc-c5c9c331914b";
+    const CHAR_UUID    = "beb5483e-36e1-4688-b7f5-ea07361b26a8";
+    let bleChar = null;
+
+    const canvas = document.getElementById("previewCanvas");
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+
+    function updatePreview() {
+      const text = document.getElementById("textInput").value;
+      const size = parseInt(document.getElementById("fontSize").value, 10);
+      document.getElementById("fontSizeVal").innerText = size;
+      const colorHex = document.getElementById("colorSelect").value.split("|")[1];
+
+      ctx.fillStyle = "#000000";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      ctx.fillStyle = colorHex;
+      ctx.font = `bold ${size}px "PingFang HK", "Microsoft JhengHei", sans-serif`;
+      ctx.textBaseline = "top";
+
+      const lines = text.split("\n");
+      const lineHeight = size + 4;
+      const totalHeight = lines.length * lineHeight;
+      let startY = Math.max(2, Math.floor((canvas.height - totalHeight) / 2));
+
+      lines.forEach((line, idx) => {
+        ctx.fillText(line, 4, startY + idx * lineHeight);
+      });
+    }
+
+    async function connectBLE() {
+      try {
+        const device = await navigator.bluetooth.requestDevice({
+          filters: [{ name: "CYD-Display" }],
+          optionalServices: [SERVICE_UUID]
+        });
+
+        device.addEventListener("gattserverdisconnected", () => {
+          bleChar = null;
+          document.getElementById("bleStatus").innerText = "● 藍牙已斷線";
+          document.getElementById("bleStatus").classList.remove("connected");
+          document.getElementById("sendBtn").disabled = true;
+        });
+
+        const server = await device.gatt.connect();
+        const service = await server.getPrimaryService(SERVICE_UUID);
+        bleChar = await service.getCharacteristic(CHAR_UUID);
+
+        document.getElementById("bleStatus").innerText = "● 已連接 CYD-Display";
+        document.getElementById("bleStatus").classList.add("connected");
+        document.getElementById("sendBtn").disabled = false;
+      } catch (err) {
+        alert("連接失敗或已取消：" + err.message);
+      }
+    }
+
+    async function sendToCYD() {
+      if (!bleChar) return;
+      const sendBtn = document.getElementById("sendBtn");
+      sendBtn.disabled = true;
+      sendBtn.innerText = "傳送中...";
+
+      try {
+        // 1. 傳送顏色指令
+        const rgb565 = parseInt(document.getElementById("colorSelect").value.split("|")[0], 16);
+        await bleChar.writeValueWithoutResponse(new Uint8Array([0x01, (rgb565 >> 8) & 0xFF, rgb565 & 0xFF]));
+
+        // 2. 讀取 Canvas 像素並壓縮成 1-bit 點陣 (1600 bytes)
+        const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+        const packed = new Uint8Array((canvas.width * canvas.height) / 8);
+
+        for (let i = 0; i < canvas.width * canvas.height; i++) {
+          const r = imgData[i * 4];
+          const g = imgData[i * 4 + 1];
+          const b = imgData[i * 4 + 2];
+          const isLit = (r + g + b) > 120 ? 1 : 0;
+          if (isLit) {
+            packed[i >> 3] |= (1 << (7 - (i & 7)));
+          }
+        }
+
+        // 3. 分包傳送 (每包 160 bytes，共 10 包)
+        const chunkSize = 160;
+        for (let offset = 0; offset < packed.length; offset += chunkSize) {
+          const slice = packed.slice(offset, offset + chunkSize);
+          const packet = new Uint8Array(3 + slice.length);
+          packet[0] = 0x02;
+          packet[1] = (offset >> 8) & 0xFF;
+          packet[2] = offset & 0xFF;
+          packet.set(slice, 3);
+          await bleChar.writeValueWithoutResponse(packet);
+          await new Promise(r => setTimeout(r, 25)); // 確保藍牙緩衝區穩定
+        }
+
+        // 4. 通知 CYD 重繪螢幕
+        await bleChar.writeValueWithoutResponse(new Uint8Array([0x03]));
+      } catch (err) {
+        alert("傳送出錯：" + err.message);
+      } finally {
+        sendBtn.disabled = false;
+        sendBtn.innerText = "傳送到 CYD 螢幕";
+      }
+    }
+
+    updatePreview();
+  </script>
+</body>
+</html>
