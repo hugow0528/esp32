@@ -1,0 +1,694 @@
+#include <Arduino.h>
+#include <SPI.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_ILI9341.h>
+#include <XPT2046_Touchscreen.h>
+
+// CYD 螢幕 SPI 腳位 (HSPI)
+#define TFT_CS   15
+#define TFT_DC    2
+#define TFT_MOSI 13
+#define TFT_CLK  14
+#define TFT_MISO 12
+#define TFT_BL   21
+
+// CYD 觸控 SPI 腳位 (VSPI)
+#define XPT2046_IRQ  36
+#define XPT2046_MOSI 32
+#define XPT2046_MISO 39
+#define XPT2046_CLK  25
+#define XPT2046_CS   33
+
+#define SPEAKER_PIN  26
+
+SPIClass tftSPI = SPIClass(HSPI);
+SPIClass touchSPI = SPIClass(VSPI);
+
+Adafruit_ILI9341 tft = Adafruit_ILI9341(&tftSPI, TFT_DC, TFT_CS, -1);
+XPT2046_Touchscreen ts(XPT2046_CS, XPT2046_IRQ);
+
+// 遊戲狀態機
+enum AppState { STATE_MENU, STATE_TETRIS, STATE_2048, STATE_CAR };
+AppState currentState = STATE_MENU;
+
+unsigned long lastTouchTime = 0;
+
+// 函數原型宣告 (避免 Arduino 預處理器重複生成預設參數)
+void beep(int freq = 1000, int duration = 30);
+
+void beep(int freq, int duration) {
+  tone(SPEAKER_PIN, freq, duration);
+}
+
+// 取得直屏觸控座標 (0~240, 0~320)
+bool getTouchPoint(int &tx, int &ty) {
+  if (ts.tirqTouched() && ts.touched()) {
+    TS_Point p = ts.getPoint();
+    tx = map(p.x, 200, 3700, 0, 240);
+    ty = map(p.y, 240, 3800, 0, 320);
+    tx = constrain(tx, 0, 239);
+    ty = constrain(ty, 0, 319);
+    return true;
+  }
+  return false;
+}
+
+// 繪製右上角返回主選單按鈕
+void drawMenuBtn() {
+  tft.fillRoundRect(184, 4, 52, 20, 4, 0x4208);
+  tft.drawRoundRect(184, 4, 52, 20, 4, ILI9341_WHITE);
+  tft.setTextColor(ILI9341_WHITE);
+  tft.setTextSize(1);
+  tft.setCursor(198, 10);
+  tft.print("MENU");
+}
+
+bool checkMenuBtnHit(int tx, int ty) {
+  return (tx >= 180 && ty <= 28);
+}
+
+// ==========================================
+// 遊戲 1：俄羅斯方塊 (TETRIS)
+// ==========================================
+const int T_COLS = 10;
+const int T_ROWS = 20;
+const int T_BSIZE = 13;
+const int T_BX = 8;
+const int T_BY = 6;
+uint8_t tBoard[T_ROWS][T_COLS];
+
+const uint16_t T_COLORS[8] = {
+  ILI9341_BLACK, ILI9341_CYAN, ILI9341_BLUE, ILI9341_ORANGE,
+  ILI9341_YELLOW, ILI9341_GREEN, ILI9341_MAGENTA, ILI9341_RED
+};
+
+const uint8_t T_SHAPES[7][4][4] = {
+  {{0,0,0,0}, {1,1,1,1}, {0,0,0,0}, {0,0,0,0}},
+  {{1,0,0,0}, {1,1,1,0}, {0,0,0,0}, {0,0,0,0}},
+  {{0,0,1,0}, {1,1,1,0}, {0,0,0,0}, {0,0,0,0}},
+  {{0,1,1,0}, {0,1,1,0}, {0,0,0,0}, {0,0,0,0}},
+  {{0,1,1,0}, {1,1,0,0}, {0,0,0,0}, {0,0,0,0}},
+  {{0,1,0,0}, {1,1,1,0}, {0,0,0,0}, {0,0,0,0}},
+  {{1,1,0,0}, {0,1,1,0}, {0,0,0,0}, {0,0,0,0}}
+};
+
+uint8_t tCurShape[4][4];
+int tCurType = 0, tNextType = 0, tCurX = 3, tCurY = 0;
+unsigned long tScore = 0;
+int tLines = 0, tLevel = 1;
+bool tGameOver = false;
+unsigned long tLastFall = 0;
+
+void tDrawCell(int col, int row, uint8_t colorIdx) {
+  int px = T_BX + col * T_BSIZE;
+  int py = T_BY + row * T_BSIZE;
+  if (colorIdx == 0) {
+    tft.fillRect(px, py, T_BSIZE, T_BSIZE, ILI9341_BLACK);
+    tft.drawRect(px, py, T_BSIZE, T_BSIZE, 0x18E3);
+  } else {
+    tft.fillRect(px + 1, py + 1, T_BSIZE - 2, T_BSIZE - 2, T_COLORS[colorIdx]);
+    tft.drawRect(px, py, T_BSIZE, T_BSIZE, ILI9341_WHITE);
+  }
+}
+
+void tDrawPiece(bool erase) {
+  for (int r = 0; r < 4; r++) {
+    for (int c = 0; c < 4; c++) {
+      if (tCurShape[r][c]) {
+        int bx = tCurX + c, by = tCurY + r;
+        if (bx >= 0 && bx < T_COLS && by >= 0 && by < T_ROWS)
+          tDrawCell(bx, by, erase ? 0 : (tCurType + 1));
+      }
+    }
+  }
+}
+
+void tDrawNext() {
+  tft.fillRect(152, 42, 76, 54, ILI9341_BLACK);
+  tft.drawRect(152, 42, 76, 54, ILI9341_DARKGREY);
+  for (int r = 0; r < 4; r++) {
+    for (int c = 0; c < 4; c++) {
+      if (T_SHAPES[tNextType][r][c]) {
+        tft.fillRect(166 + c * 12 + 1, 56 + r * 12 + 1, 10, 10, T_COLORS[tNextType + 1]);
+      }
+    }
+  }
+}
+
+void tDrawStats() {
+  tft.fillRect(150, 112, 84, 145, ILI9341_BLACK);
+  tft.setTextColor(ILI9341_CYAN); tft.setTextSize(1); tft.setCursor(152, 116); tft.print("SCORE");
+  tft.setTextColor(ILI9341_WHITE); tft.setTextSize(2); tft.setCursor(152, 130); tft.print(tScore);
+  tft.setTextColor(ILI9341_YELLOW); tft.setTextSize(1); tft.setCursor(152, 165); tft.print("LEVEL");
+  tft.setTextColor(ILI9341_WHITE); tft.setTextSize(2); tft.setCursor(152, 179); tft.print(tLevel);
+  tft.setTextColor(ILI9341_GREEN); tft.setTextSize(1); tft.setCursor(152, 212); tft.print("LINES");
+  tft.setTextColor(ILI9341_WHITE); tft.setTextSize(2); tft.setCursor(152, 226); tft.print(tLines);
+}
+
+bool tCollide(int nx, int ny, uint8_t sh[4][4]) {
+  for (int r = 0; r < 4; r++) {
+    for (int c = 0; c < 4; c++) {
+      if (sh[r][c]) {
+        int bx = nx + c, by = ny + r;
+        if (bx < 0 || bx >= T_COLS || by >= T_ROWS) return true;
+        if (by >= 0 && tBoard[by][bx] != 0) return true;
+      }
+    }
+  }
+  return false;
+}
+
+void tSpawn() {
+  tCurType = tNextType;
+  tNextType = random(0, 7);
+  tCurX = 3; tCurY = 0;
+  memcpy(tCurShape, T_SHAPES[tCurType], sizeof(tCurShape));
+  tDrawNext();
+
+  if (tCollide(tCurX, tCurY, tCurShape)) {
+    tGameOver = true;
+    beep(300, 300);
+    tft.fillRect(20, 110, 200, 70, ILI9341_MAROON);
+    tft.drawRect(20, 110, 200, 70, ILI9341_WHITE);
+    tft.setTextColor(ILI9341_WHITE); tft.setTextSize(2); tft.setCursor(52, 124); tft.print("GAME OVER");
+    tft.setTextSize(1); tft.setCursor(54, 154); tft.print("Tap screen to retry");
+  } else {
+    tDrawPiece(false);
+  }
+}
+
+void tLockAndClear() {
+  for (int r = 0; r < 4; r++)
+    for (int c = 0; c < 4; c++)
+      if (tCurShape[r][c] && tCurY + r >= 0)
+        tBoard[tCurY + r][tCurX + c] = tCurType + 1;
+
+  int cleared = 0;
+  for (int r = T_ROWS - 1; r >= 0; r--) {
+    bool full = true;
+    for (int c = 0; c < T_COLS; c++) if (tBoard[r][c] == 0) full = false;
+    if (full) {
+      cleared++;
+      for (int rr = r; rr > 0; rr--)
+        for (int c = 0; c < T_COLS; c++) tBoard[rr][c] = tBoard[rr - 1][c];
+      for (int c = 0; c < T_COLS; c++) tBoard[0][c] = 0;
+      r++;
+    }
+  }
+
+  if (cleared > 0) {
+    beep(1500, 60);
+    const int pts[5] = {0, 100, 300, 500, 800};
+    tScore += pts[cleared] * tLevel;
+    tLines += cleared;
+    tLevel = 1 + (tLines / 10);
+    tDrawStats();
+    for (int r = 0; r < T_ROWS; r++)
+      for (int c = 0; c < T_COLS; c++) tDrawCell(c, r, tBoard[r][c]);
+  } else {
+    beep(600, 20);
+  }
+  tSpawn();
+}
+
+void tRotate() {
+  if (tCurType == 3) return;
+  uint8_t temp[4][4] = {0};
+  int sz = (tCurType == 0) ? 4 : 3;
+  for (int r = 0; r < sz; r++)
+    for (int c = 0; c < sz; c++) temp[c][sz - 1 - r] = tCurShape[r][c];
+  if (!tCollide(tCurX, tCurY, temp)) {
+    tDrawPiece(true);
+    memcpy(tCurShape, temp, sizeof(tCurShape));
+    tDrawPiece(false);
+    beep(1100, 20);
+  }
+}
+
+void startTetris() {
+  currentState = STATE_TETRIS;
+  memset(tBoard, 0, sizeof(tBoard));
+  tScore = 0; tLines = 0; tLevel = 1; tGameOver = false;
+
+  tft.fillScreen(ILI9341_BLACK);
+  drawMenuBtn();
+  tft.drawRect(T_BX - 2, T_BY - 2, T_COLS * T_BSIZE + 4, T_ROWS * T_BSIZE + 4, ILI9341_WHITE);
+  tft.setTextColor(ILI9341_WHITE); tft.setTextSize(1); tft.setCursor(152, 28); tft.print("NEXT");
+
+  for (int r = 0; r < T_ROWS; r++)
+    for (int c = 0; c < T_COLS; c++) tDrawCell(c, r, 0);
+
+  tDrawStats();
+
+  const char* labels[4] = {"<", ">", "ROT", "v"};
+  int btnX[4] = {6, 65, 124, 183};
+  for (int i = 0; i < 4; i++) {
+    tft.fillRoundRect(btnX[i], 274, 52, 40, 6, 0x2104);
+    tft.drawRoundRect(btnX[i], 274, 52, 40, 6, ILI9341_LIGHTGREY);
+    tft.setTextColor(ILI9341_WHITE); tft.setTextSize(2);
+    tft.setCursor(btnX[i] + ((i == 2) ? 8 : 20), 286);
+    tft.print(labels[i]);
+  }
+
+  tNextType = random(0, 7);
+  tSpawn();
+  tLastFall = millis();
+}
+
+void loopTetris() {
+  unsigned long now = millis();
+  int tx, ty;
+  if (getTouchPoint(tx, ty) && now - lastTouchTime > 110) {
+    lastTouchTime = now;
+    if (checkMenuBtnHit(tx, ty)) { beep(800, 30); extern void showMenu(); showMenu(); return; }
+    if (tGameOver) { delay(250); startTetris(); return; }
+    if (ty >= 265) {
+      if (tx < 62) { if (!tCollide(tCurX - 1, tCurY, tCurShape)) { tDrawPiece(true); tCurX--; tDrawPiece(false); } }
+      else if (tx < 121) { if (!tCollide(tCurX + 1, tCurY, tCurShape)) { tDrawPiece(true); tCurX++; tDrawPiece(false); } }
+      else if (tx < 180) { tRotate(); }
+      else {
+        if (!tCollide(tCurX, tCurY + 1, tCurShape)) { tDrawPiece(true); tCurY++; tDrawPiece(false); }
+        else tLockAndClear();
+      }
+    }
+  }
+  if (!tGameOver && now - tLastFall >= max(120, 650 - (tLevel - 1) * 60)) {
+    tLastFall = now;
+    if (!tCollide(tCurX, tCurY + 1, tCurShape)) { tDrawPiece(true); tCurY++; tDrawPiece(false); }
+    else tLockAndClear();
+  }
+}
+
+// ==========================================
+// 遊戲 2：經典 2048
+// ==========================================
+int grid2048[4][4];
+unsigned long score2048 = 0;
+bool over2048 = false;
+int swipeStartX = -1, swipeStartY = -1;
+
+uint16_t get2048Color(int val) {
+  switch (val) {
+    case 0: return 0x3186;
+    case 2: return 0xEF7D;
+    case 4: return 0xEEB7;
+    case 8: return 0xF58F;
+    case 16: return 0xF48A;
+    case 32: return 0xF389;
+    case 64: return 0xF2A6;
+    case 128: return 0xEE6E;
+    case 256: return 0xEE2B;
+    case 512: return 0xEDE8;
+    case 1024: return 0xEDA5;
+    case 2048: return 0xED62;
+    default: return ILI9341_MAGENTA;
+  }
+}
+
+void draw2048Board() {
+  tft.fillRect(10, 6, 165, 22, ILI9341_BLACK);
+  tft.setTextColor(ILI9341_YELLOW); tft.setTextSize(2); tft.setCursor(10, 8);
+  tft.print("2048  ");
+  tft.setTextColor(ILI9341_WHITE); tft.setTextSize(1); tft.setCursor(75, 12);
+  tft.print("SCORE: "); tft.print(score2048);
+
+  int startX = 12, startY = 38, cell = 52, gap = 4;
+  tft.fillRoundRect(startX - 4, startY - 4, 224, 224, 8, 0x2104);
+
+  for (int r = 0; r < 4; r++) {
+    for (int c = 0; c < 4; c++) {
+      int val = grid2048[r][c];
+      int x = startX + c * (cell + gap);
+      int y = startY + r * (cell + gap);
+      tft.fillRoundRect(x, y, cell, cell, 6, get2048Color(val));
+      if (val > 0) {
+        tft.setTextColor(val <= 4 ? ILI9341_BLACK : ILI9341_WHITE);
+        int sz = (val >= 1000) ? 1 : 2;
+        tft.setTextSize(sz);
+        int digits = String(val).length();
+        int tx = x + (cell - digits * 6 * sz) / 2;
+        int ty = y + (cell - 8 * sz) / 2;
+        tft.setCursor(tx, ty);
+        tft.print(val);
+      }
+    }
+  }
+}
+
+void spawn2048Tile() {
+  int emptyR[16], emptyC[16], cnt = 0;
+  for (int r = 0; r < 4; r++)
+    for (int c = 0; c < 4; c++)
+      if (grid2048[r][c] == 0) { emptyR[cnt] = r; emptyC[cnt] = c; cnt++; }
+  if (cnt > 0) {
+    int idx = random(0, cnt);
+    grid2048[emptyR[idx]][emptyC[idx]] = (random(0, 10) < 9) ? 2 : 4;
+  }
+}
+
+bool check2048Over() {
+  for (int r = 0; r < 4; r++) {
+    for (int c = 0; c < 4; c++) {
+      if (grid2048[r][c] == 0) return false;
+      if (c < 3 && grid2048[r][c] == grid2048[r][c + 1]) return false;
+      if (r < 3 && grid2048[r][c] == grid2048[r + 1][c]) return false;
+    }
+  }
+  return true;
+}
+
+// dir: 0=LEFT, 1=RIGHT, 2=UP, 3=DOWN
+void move2048(int dir) {
+  if (over2048) return;
+  bool moved = false;
+
+  for (int i = 0; i < 4; i++) {
+    int line[4];
+    for (int j = 0; j < 4; j++) {
+      if (dir == 0) line[j] = grid2048[i][j];
+      else if (dir == 1) line[j] = grid2048[i][3 - j];
+      else if (dir == 2) line[j] = grid2048[j][i];
+      else line[j] = grid2048[3 - j][i];
+    }
+
+    int temp[4] = {0}, pos = 0;
+    for (int j = 0; j < 4; j++) if (line[j] != 0) temp[pos++] = line[j];
+
+    for (int j = 0; j < 3; j++) {
+      if (temp[j] != 0 && temp[j] == temp[j + 1]) {
+        temp[j] *= 2;
+        score2048 += temp[j];
+        temp[j + 1] = 0;
+      }
+    }
+
+    int finalLine[4] = {0}; pos = 0;
+    for (int j = 0; j < 4; j++) if (temp[j] != 0) finalLine[pos++] = temp[j];
+
+    for (int j = 0; j < 4; j++) {
+      int oldVal;
+      if (dir == 0) { oldVal = grid2048[i][j]; grid2048[i][j] = finalLine[j]; }
+      else if (dir == 1) { oldVal = grid2048[i][3 - j]; grid2048[i][3 - j] = finalLine[j]; }
+      else if (dir == 2) { oldVal = grid2048[j][i]; grid2048[j][i] = finalLine[j]; }
+      else { oldVal = grid2048[3 - j][i]; grid2048[3 - j][i] = finalLine[j]; }
+      if (oldVal != finalLine[j]) moved = true;
+    }
+  }
+
+  if (moved) {
+    beep(1200, 20);
+    spawn2048Tile();
+    draw2048Board();
+    if (check2048Over()) {
+      over2048 = true;
+      beep(300, 300);
+      tft.fillRect(20, 115, 200, 65, ILI9341_MAROON);
+      tft.drawRect(20, 115, 200, 65, ILI9341_WHITE);
+      tft.setTextColor(ILI9341_WHITE); tft.setTextSize(2); tft.setCursor(45, 128); tft.print("NO MORE MOVES");
+      tft.setTextSize(1); tft.setCursor(55, 155); tft.print("Tap board to restart");
+    }
+  }
+}
+
+void start2048() {
+  currentState = STATE_2048;
+  memset(grid2048, 0, sizeof(grid2048));
+  score2048 = 0; over2048 = false;
+  spawn2048Tile();
+  spawn2048Tile();
+
+  tft.fillScreen(ILI9341_BLACK);
+  drawMenuBtn();
+  draw2048Board();
+
+  // 底部四方向按鈕 (支援按鍵或棋盤滑動)
+  const char* dLabels[4] = {"<", "UP", "DN", ">"};
+  int btnX[4] = {8, 66, 124, 182};
+  for (int i = 0; i < 4; i++) {
+    tft.fillRoundRect(btnX[i], 272, 50, 42, 6, 0x2104);
+    tft.drawRoundRect(btnX[i], 272, 50, 42, 6, ILI9341_LIGHTGREY);
+    tft.setTextColor(ILI9341_WHITE); tft.setTextSize(2);
+    tft.setCursor(btnX[i] + ((i == 1 || i == 2) ? 13 : 19), 285);
+    tft.print(dLabels[i]);
+  }
+}
+
+void loop2048() {
+  int tx, ty;
+  unsigned long now = millis();
+  if (getTouchPoint(tx, ty)) {
+    if (swipeStartX == -1) {
+      swipeStartX = tx;
+      swipeStartY = ty;
+    }
+  } else if (swipeStartX != -1) {
+    // 手指放開，判斷點擊定滑動
+    int dx = tx - swipeStartX;
+    int dy = ty - swipeStartY;
+    int sx = swipeStartX, sy = swipeStartY;
+    swipeStartX = -1; swipeStartY = -1;
+
+    if (now - lastTouchTime < 150) return;
+    lastTouchTime = now;
+
+    if (checkMenuBtnHit(sx, sy)) { beep(800, 30); extern void showMenu(); showMenu(); return; }
+    if (over2048) { start2048(); return; }
+
+    if (sy >= 265) {
+      if (sx < 64) move2048(0);
+      else if (sx < 122) move2048(2);
+      else if (sx < 180) move2048(3);
+      else move2048(1);
+    } else if (abs(dx) > 22 || abs(dy) > 22) {
+      if (abs(dx) > abs(dy)) move2048(dx > 0 ? 1 : 0);
+      else move2048(dy > 0 ? 3 : 2);
+    }
+  }
+}
+
+// ==========================================
+// 遊戲 3：賽車躲避障礙物 (CAR DODGE)
+// ==========================================
+int playerLane = 1; // 0=左, 1=中, 2=右
+int prevPlayerLane = 1;
+const int LANE_X[3] = {46, 106, 166};
+const int PLAYER_Y = 235;
+
+struct EnemyCar {
+  bool active;
+  int lane;
+  int y;
+  int prevY;
+  uint16_t color;
+};
+
+EnemyCar enemies[3];
+unsigned long carScore = 0;
+bool carGameOver = false;
+unsigned long lastCarFrame = 0;
+unsigned long lastSpawnTime = 0;
+int roadStripeOffset = 0;
+
+void drawCarSprite(int x, int y, uint16_t bodyColor, bool isPlayer) {
+  // 車身 (寬 28, 高 44)
+  tft.fillRoundRect(x, y, 28, 44, 5, bodyColor);
+  tft.drawRoundRect(x, y, 28, 44, 5, ILI9341_WHITE);
+  // 車窗
+  tft.fillRect(x + 4, y + (isPlayer ? 10 : 22), 20, 10, 0x0010);
+  // 四個車輪
+  tft.fillRect(x - 3, y + 6, 3, 10, ILI9341_DARKGREY);
+  tft.fillRect(x + 28, y + 6, 3, 10, ILI9341_DARKGREY);
+  tft.fillRect(x - 3, y + 28, 3, 10, ILI9341_DARKGREY);
+  tft.fillRect(x + 28, y + 28, 3, 10, ILI9341_DARKGREY);
+}
+
+void eraseCarSprite(int x, int y) {
+  tft.fillRect(x - 4, y - 2, 36, 48, 0x2104); // 瀝青路面底色
+}
+
+void startCar() {
+  currentState = STATE_CAR;
+  playerLane = 1; prevPlayerLane = 1;
+  carScore = 0; carGameOver = false;
+  for (int i = 0; i < 3; i++) enemies[i].active = false;
+
+  tft.fillScreen(0x1322); // 草地深綠色背景
+  // 繪製三線道公路 (x: 30 ~ 210)
+  tft.fillRect(30, 28, 180, 292, 0x2104);
+  tft.fillRect(26, 28, 4, 292, ILI9341_WHITE);
+  tft.fillRect(210, 28, 4, 292, ILI9341_WHITE);
+
+  // 頂部狀態欄
+  tft.fillRect(0, 0, 240, 28, ILI9341_BLACK);
+  drawMenuBtn();
+
+  drawCarSprite(LANE_X[playerLane], PLAYER_Y, ILI9341_CYAN, true);
+  lastCarFrame = millis();
+  lastSpawnTime = millis();
+}
+
+void loopCar() {
+  unsigned long now = millis();
+  int tx, ty;
+
+  if (getTouchPoint(tx, ty) && now - lastTouchTime > 130) {
+    lastTouchTime = now;
+    if (checkMenuBtnHit(tx, ty)) { beep(800, 30); extern void showMenu(); showMenu(); return; }
+    if (carGameOver) { delay(250); startCar(); return; }
+
+    if (ty > 30) {
+      if (tx < 120 && playerLane > 0) {
+        prevPlayerLane = playerLane;
+        playerLane--;
+        eraseCarSprite(LANE_X[prevPlayerLane], PLAYER_Y);
+        drawCarSprite(LANE_X[playerLane], PLAYER_Y, ILI9341_CYAN, true);
+        beep(900, 15);
+      } else if (tx >= 120 && playerLane < 2) {
+        prevPlayerLane = playerLane;
+        playerLane++;
+        eraseCarSprite(LANE_X[prevPlayerLane], PLAYER_Y);
+        drawCarSprite(LANE_X[playerLane], PLAYER_Y, ILI9341_CYAN, true);
+        beep(900, 15);
+      }
+    }
+  }
+
+  if (carGameOver) return;
+
+  // 遊戲物理更新 (約 30 FPS)
+  if (now - lastCarFrame >= 32) {
+    lastCarFrame = now;
+    int speed = 5 + min(9, (int)(carScore / 15));
+
+    // 繪製滾動車道虛線
+    roadStripeOffset = (roadStripeOffset + speed) % 30;
+    for (int y = 32; y < 310; y += 30) {
+      int sy = y + roadStripeOffset;
+      if (sy < 315) {
+        tft.fillRect(89, sy - speed, 3, 14, 0x2104);
+        tft.fillRect(149, sy - speed, 3, 14, 0x2104);
+        tft.fillRect(89, sy, 3, 14, ILI9341_LIGHTGREY);
+        tft.fillRect(149, sy, 3, 14, ILI9341_LIGHTGREY);
+      }
+    }
+
+    // 生成新障礙車
+    unsigned long spawnInterval = max(550UL, 1300UL - carScore * 8);
+    if (now - lastSpawnTime >= spawnInterval) {
+      lastSpawnTime = now;
+      for (int i = 0; i < 3; i++) {
+        if (!enemies[i].active) {
+          enemies[i].active = true;
+          enemies[i].lane = random(0, 3);
+          enemies[i].y = 30;
+          enemies[i].prevY = 30;
+          enemies[i].color = (random(0, 2) == 0) ? ILI9341_RED : ILI9341_ORANGE;
+          break;
+        }
+      }
+    }
+
+    // 更新所有障礙車位置與碰撞偵測
+    for (int i = 0; i < 3; i++) {
+      if (enemies[i].active) {
+        eraseCarSprite(LANE_X[enemies[i].lane], enemies[i].prevY);
+        enemies[i].y += speed;
+        enemies[i].prevY = enemies[i].y;
+
+        if (enemies[i].y > 320) {
+          enemies[i].active = false;
+          carScore++;
+          tft.fillRect(8, 6, 165, 18, ILI9341_BLACK);
+          tft.setTextColor(ILI9341_YELLOW); tft.setTextSize(2); tft.setCursor(10, 6);
+          tft.print("SCORE: "); tft.print(carScore);
+        } else {
+          drawCarSprite(LANE_X[enemies[i].lane], enemies[i].y, enemies[i].color, false);
+
+          // 碰撞判定
+          if (enemies[i].lane == playerLane &&
+              enemies[i].y + 40 >= PLAYER_Y + 4 &&
+              enemies[i].y <= PLAYER_Y + 40) {
+            carGameOver = true;
+            beep(250, 400);
+            tft.fillRect(20, 115, 200, 75, ILI9341_MAROON);
+            tft.drawRect(20, 115, 200, 75, ILI9341_WHITE);
+            tft.setTextColor(ILI9341_WHITE); tft.setTextSize(2); tft.setCursor(68, 128); tft.print("CRASH!");
+            tft.setTextSize(1); tft.setCursor(54, 160); tft.print("Tap screen to restart");
+          }
+        }
+      }
+    }
+    // 重繪玩家跑車防止虛線覆蓋
+    drawCarSprite(LANE_X[playerLane], PLAYER_Y, ILI9341_CYAN, true);
+  }
+}
+
+// ==========================================
+// 主選單 (GAME LAUNCHER)
+// ==========================================
+void showMenu() {
+  currentState = STATE_MENU;
+  tft.fillScreen(0x0841); // 深藍科技底色
+
+  tft.setTextColor(ILI9341_CYAN);
+  tft.setTextSize(2);
+  tft.setCursor(42, 22);
+  tft.print("CYD ARCADE 3-IN-1");
+  tft.drawFastHLine(20, 48, 200, ILI9341_DARKGREY);
+
+  const char* titles[3] = {"1. TETRIS", "2. 2048 PUZZLE", "3. CAR DODGE"};
+  const char* subs[3]   = {"Classic Block Stacker", "Swipe or Tap to Merge", "Tap Left / Right to Steer"};
+  uint16_t cardColors[3] = {0x19B5, 0x9320, 0x8800};
+
+  for (int i = 0; i < 3; i++) {
+    int y = 66 + i * 78;
+    tft.fillRoundRect(20, y, 200, 64, 10, cardColors[i]);
+    tft.drawRoundRect(20, y, 200, 64, 10, ILI9341_WHITE);
+
+    tft.setTextColor(ILI9341_WHITE);
+    tft.setTextSize(2);
+    tft.setCursor(34, y + 14);
+    tft.print(titles[i]);
+
+    tft.setTextColor(ILI9341_LIGHTGREY);
+    tft.setTextSize(1);
+    tft.setCursor(34, y + 40);
+    tft.print(subs[i]);
+  }
+}
+
+void setup() {
+  pinMode(TFT_BL, OUTPUT);
+  digitalWrite(TFT_BL, HIGH);
+  randomSeed(analogRead(34));
+
+  tftSPI.begin(TFT_CLK, TFT_MISO, TFT_MOSI, TFT_CS);
+  tft.begin(40000000);
+  tft.setRotation(0); // 統一直屏 (240x320)
+
+  touchSPI.begin(XPT2046_CLK, XPT2046_MISO, XPT2046_MOSI, XPT2046_CS);
+  ts.begin(touchSPI);
+  ts.setRotation(0);
+
+  showMenu();
+}
+
+void loop() {
+  if (currentState == STATE_MENU) {
+    int tx, ty;
+    if (getTouchPoint(tx, ty) && millis() - lastTouchTime > 250) {
+      lastTouchTime = millis();
+      if (tx >= 20 && tx <= 220) {
+        if (ty >= 66 && ty <= 130) { beep(1200, 40); startTetris(); }
+        else if (ty >= 144 && ty <= 208) { beep(1200, 40); start2048(); }
+        else if (ty >= 222 && ty <= 286) { beep(1200, 40); startCar(); }
+      }
+    }
+  } else if (currentState == STATE_TETRIS) {
+    loopTetris();
+  } else if (currentState == STATE_2048) {
+    loop2048();
+  } else if (currentState == STATE_CAR) {
+    loopCar();
+  }
+}
