@@ -1,0 +1,347 @@
+#include <Arduino.h>
+#include <SPI.h>
+#include <BLEDevice.h>
+#include <BLEUtils.h>
+#include <BLEServer.h>
+#include <BLE2902.h>
+#include <BLEHIDDevice.h>
+#include <HIDTypes.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_ILI9341.h>
+#include <XPT2046_Touchscreen.h>
+
+// ==========================================
+// 1. 原生 BLE 鍵盤設定（免外置庫，名稱: esp32 presenter）
+// ==========================================
+BLEHIDDevice* hid;
+BLECharacteristic* inputKeyboard;
+bool bleConnected = false;
+
+// 標準 USB HID Keyboard Report Descriptor
+static const uint8_t _hidReportDescriptor[] = {
+  0x05, 0x01, // USAGE_PAGE (Generic Desktop)
+  0x09, 0x06, // USAGE (Keyboard)
+  0xa1, 0x01, // COLLECTION (Application)
+  0x05, 0x07, //   USAGE_PAGE (Keyboard/Keypad)
+  0x19, 0xe0, //   USAGE_MINIMUM (Keyboard LeftControl)
+  0x29, 0xe7, //   USAGE_MAXIMUM (Keyboard Right GUI)
+  0x15, 0x00, //   LOGICAL_MINIMUM (0)
+  0x25, 0x01, //   LOGICAL_MAXIMUM (1)
+  0x75, 0x01, //   REPORT_SIZE (1)
+  0x95, 0x08, //   REPORT_COUNT (8)
+  0x81, 0x02, //   INPUT (Data,Var,Abs)
+  0x95, 0x01, //   REPORT_COUNT (1)
+  0x75, 0x08, //   REPORT_SIZE (8)
+  0x81, 0x03, //   INPUT (Cnst,Var,Abs)
+  0x95, 0x06, //   REPORT_COUNT (6)
+  0x75, 0x08, //   REPORT_SIZE (8)
+  0x15, 0x00, //   LOGICAL_MINIMUM (0)
+  0x25, 0x65, //   LOGICAL_MAXIMUM (101)
+  0x05, 0x07, //   USAGE_PAGE (Keyboard/Keypad)
+  0x19, 0x00, //   USAGE_MINIMUM (Reserved)
+  0x29, 0x65, //   USAGE_MAXIMUM (Keyboard Application)
+  0x81, 0x00, //   INPUT (Data,Ary,Abs)
+  0xc0        // END_COLLECTION
+};
+
+// HID 鍵碼定義 (Usage ID)
+#define HID_KEY_ENTER       0x28
+#define HID_KEY_ESC         0x29
+#define HID_KEY_RIGHT_ARROW 0x4F
+#define HID_KEY_LEFT_ARROW  0x50
+#define HID_KEY_F5          0x3E
+#define HID_KEY_B           0x05
+
+class BleServerCallbacks : public BLEServerCallbacks {
+  void onConnect(BLEServer* pServer) {
+    bleConnected = true;
+  }
+  void onDisconnect(BLEServer* pServer) {
+    bleConnected = false;
+    pServer->getAdvertising()->start();
+  }
+};
+
+void sendKey(uint8_t keycode) {
+  if (!bleConnected) return;
+  uint8_t report[8] = { 0, 0, keycode, 0, 0, 0, 0, 0 };
+  inputKeyboard->setValue(report, 8);
+  inputKeyboard->notify();
+  delay(25);
+  uint8_t release[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+  inputKeyboard->setValue(release, 8);
+  inputKeyboard->notify();
+}
+
+void initBlePresenter() {
+  BLEDevice::init("esp32 presenter");
+  BLEServer* pServer = BLEDevice::createServer();
+  pServer->setCallbacks(new BleServerCallbacks());
+
+  hid = new BLEHIDDevice(pServer);
+  inputKeyboard = hid->inputReport(0);
+
+  hid->manufacturer()->setValue("HugoDIY");
+  hid->pnp(0x02, 0xe502, 0xa111, 0x0210);
+  hid->hidInfo(0x00, 0x02);
+
+  BLESecurity* pSecurity = new BLESecurity();
+  pSecurity->setAuthenticationMode(ESP_LE_AUTH_BOND);
+
+  hid->reportMap((uint8_t*)_hidReportDescriptor, sizeof(_hidReportDescriptor));
+  hid->startServices();
+
+  BLEAdvertising* pAdvertising = pServer->getAdvertising();
+  pAdvertising->setAppearance(HID_KEYBOARD);
+  pAdvertising->addServiceUUID(hid->hidService()->getUUID());
+  pAdvertising->start();
+  hid->setBatteryLevel(100);
+}
+
+// CYD 螢幕 SPI 腳位 (HSPI)
+#define TFT_CS   15
+#define TFT_DC    2
+#define TFT_MOSI 13
+#define TFT_CLK  14
+#define TFT_MISO 12
+#define TFT_BL   21
+
+// CYD 觸控 SPI 腳位 (VSPI)
+#define XPT2046_IRQ  36
+#define XPT2046_MOSI 32
+#define XPT2046_MISO 39
+#define XPT2046_CLK  25
+#define XPT2046_CS   33
+
+#define SPEAKER_PIN  26
+
+SPIClass tftSPI = SPIClass(HSPI);
+SPIClass touchSPI = SPIClass(VSPI);
+
+Adafruit_ILI9341 tft = Adafruit_ILI9341(&tftSPI, TFT_DC, TFT_CS, -1);
+XPT2046_Touchscreen ts(XPT2046_CS, XPT2046_IRQ);
+
+// 亮色極簡配色 (RGB565)
+#define C_BG        0xF7BE // 珍珠白底色
+#define C_CARD      0xFFFF // 純白卡片
+#define C_BORDER    0xDEFB // 淺灰邊框
+#define C_ICON_DARK 0x2965 // 深灰矢量圖標
+#define C_ICON_MUTE 0xAD55 // 淺灰次要圖標
+#define C_BLUE      0x03DF // 亮藍主色
+#define C_BLUE_BG   0xEFFD // 淺天藍底
+#define C_GREEN     0x0547 // 翡翠綠
+#define C_GREEN_BG  0xE7FA // 淺綠底
+#define C_ORANGE    0xF380 // 暖陽橙
+#define C_RED       0xE186 // 珊瑚紅
+
+bool prevBleConnected = false;
+unsigned long lastBtnTime = 0;
+unsigned long sessionStartTime = 0;
+unsigned long lastBarUpdate = 0;
+bool blackScreenActive = false;
+
+void beep(int freq, int duration) {
+  tone(SPEAKER_PIN, freq, duration);
+}
+
+// 1. 頂部藍牙標誌
+void drawBluetoothIcon(int cx, int cy, bool connected) {
+  uint16_t bg = connected ? C_BLUE_BG : 0xFEEE;
+  uint16_t fg = connected ? C_BLUE : C_ORANGE;
+
+  tft.fillRoundRect(cx - 14, cy - 14, 28, 28, 8, bg);
+  tft.drawRoundRect(cx - 14, cy - 14, 28, 28, 8, fg);
+
+  tft.drawLine(cx, cy - 9, cx, cy + 9, fg);
+  tft.drawLine(cx + 1, cy - 9, cx + 1, cy + 9, fg);
+  tft.drawLine(cx, cy - 9, cx + 5, cy - 4, fg);
+  tft.drawLine(cx + 5, cy - 4, cx - 5, cy + 4, fg);
+  tft.drawLine(cx, cy + 9, cx + 5, cy + 4, fg);
+  tft.drawLine(cx + 5, cy + 4, cx - 5, cy - 4, fg);
+}
+
+// 2. 頂部計時進度條（每 10 分鐘為一滿格，點按可歸零）
+void drawTimerBar() {
+  int bx = 46, by = 14, bw = 266, bh = 16;
+  tft.fillRoundRect(bx, by, bw, bh, 8, C_CARD);
+  tft.drawRoundRect(bx, by, bw, bh, 8, C_BORDER);
+
+  unsigned long elapsedSec = (millis() - sessionStartTime) / 1000;
+  int fillW = map(constrain(elapsedSec, 0, 600), 0, 600, 4, bw - 4);
+  uint16_t barColor = (elapsedSec < 480) ? C_GREEN : ((elapsedSec < 570) ? C_ORANGE : C_RED);
+
+  tft.fillRoundRect(bx + 2, by + 2, fillW, bh - 4, 6, barColor);
+}
+
+// 3. 上一頁大按鈕 (Prev: x=8..122, y=42..180)
+void drawPrevButton(bool pressed) {
+  int x = 8, y = 42, w = 114, h = 138;
+  uint16_t bg = pressed ? C_BLUE_BG : C_CARD;
+  uint16_t bd = pressed ? C_BLUE : C_BORDER;
+  uint16_t fg = pressed ? C_BLUE : C_ICON_DARK;
+
+  tft.fillRoundRect(x, y, w, h, 14, bg);
+  tft.drawRoundRect(x, y, w, h, 14, bd);
+
+  int cx = x + w / 2;
+  int cy = y + h / 2;
+  tft.fillTriangle(cx - 18, cy, cx + 12, cy - 22, cx + 12, cy + 22, fg);
+}
+
+// 4. 下一頁特大主按鈕 (Next: x=130..312, y=42..180)
+void drawNextButton(bool pressed) {
+  int x = 130, y = 42, w = 182, h = 138;
+  uint16_t bg = pressed ? C_BLUE : C_BLUE_BG;
+  uint16_t fg = pressed ? C_CARD : C_BLUE;
+
+  tft.fillRoundRect(x, y, w, h, 14, bg);
+  tft.drawRoundRect(x, y, w, h, 14, C_BLUE);
+
+  int cx = x + w / 2;
+  int cy = y + h / 2;
+  tft.fillTriangle(cx + 24, cy, cx - 14, cy - 28, cx - 14, cy + 28, fg);
+}
+
+// 5. 底部三個工具鍵 (y=188..232)
+void drawBottomTools(int activeBtn) {
+  int y = 188, h = 44, w = 96;
+
+  // [1] 開始放映 (F5) - Play Icon
+  int x1 = 8;
+  tft.fillRoundRect(x1, y, w, h, 10, (activeBtn == 1) ? C_GREEN_BG : C_CARD);
+  tft.drawRoundRect(x1, y, w, h, 10, (activeBtn == 1) ? C_GREEN : C_BORDER);
+  int cx1 = x1 + w / 2, cy1 = y + h / 2;
+  tft.fillTriangle(cx1 - 8, cy1 - 11, cx1 - 8, cy1 + 11, cx1 + 12, cy1, C_GREEN);
+
+  // [2] 黑屏切換 (B) - Screen Blank Icon
+  int x2 = 112;
+  uint16_t bg2 = (blackScreenActive || activeBtn == 2) ? C_ICON_DARK : C_CARD;
+  uint16_t fg2 = (blackScreenActive || activeBtn == 2) ? C_CARD : C_ICON_DARK;
+  tft.fillRoundRect(x2, y, w, h, 10, bg2);
+  tft.drawRoundRect(x2, y, w, h, 10, C_BORDER);
+  int cx2 = x2 + w / 2, cy2 = y + h / 2;
+  tft.drawRoundRect(cx2 - 14, cy2 - 10, 28, 18, 3, fg2);
+  tft.drawFastHLine(cx2 - 6, cy2 + 11, 12, fg2);
+  if (blackScreenActive) {
+    tft.drawLine(cx2 - 12, cy2 + 8, cx2 + 12, cy2 - 8, C_ORANGE);
+    tft.drawLine(cx2 - 11, cy2 + 8, cx2 + 13, cy2 - 8, C_ORANGE);
+  }
+
+  // [3] 結束放映 (ESC) - Close X Icon
+  int x3 = 216;
+  tft.fillRoundRect(x3, y, w, h, 10, (activeBtn == 3) ? 0xFEEE : C_CARD);
+  tft.drawRoundRect(x3, y, w, h, 10, (activeBtn == 3) ? C_RED : C_BORDER);
+  int cx3 = x3 + w / 2, cy3 = y + h / 2;
+  tft.drawLine(cx3 - 9, cy3 - 9, cx3 + 9, cy3 + 9, C_RED);
+  tft.drawLine(cx3 - 8, cy3 - 9, cx3 + 10, cy3 + 9, C_RED);
+  tft.drawLine(cx3 + 9, cy3 - 9, cx3 - 9, cy3 + 9, C_RED);
+  tft.drawLine(cx3 + 8, cy3 - 9, cx3 - 10, cy3 + 9, C_RED);
+}
+
+void drawUI() {
+  tft.fillScreen(C_BG);
+  drawBluetoothIcon(22, 22, bleConnected);
+  drawTimerBar();
+  drawPrevButton(false);
+  drawNextButton(false);
+  drawBottomTools(0);
+}
+
+void setup() {
+  pinMode(TFT_BL, OUTPUT);
+  digitalWrite(TFT_BL, HIGH);
+
+  tftSPI.begin(TFT_CLK, TFT_MISO, TFT_MOSI, TFT_CS);
+  tft.begin(40000000);
+  tft.setRotation(1);
+
+  touchSPI.begin(XPT2046_CLK, XPT2046_MISO, XPT2046_MOSI, XPT2046_CS);
+  ts.begin(touchSPI);
+  ts.setRotation(1);
+
+  sessionStartTime = millis();
+  initBlePresenter();
+  drawUI();
+}
+
+void loop() {
+  unsigned long now = millis();
+
+  // 更新藍牙連線圖標
+  if (bleConnected != prevBleConnected) {
+    prevBleConnected = bleConnected;
+    drawBluetoothIcon(22, 22, bleConnected);
+    if (bleConnected) beep(1400, 50);
+  }
+
+  // 每秒更新頂部計時進度條
+  if (now - lastBarUpdate >= 1000) {
+    lastBarUpdate = now;
+    drawTimerBar();
+  }
+
+  if (ts.tirqTouched() && ts.touched()) {
+    TS_Point p = ts.getPoint();
+    int x = map(p.x, 200, 3700, 0, 320);
+    int y = map(p.y, 240, 3800, 0, 240);
+    x = constrain(x, 0, 319);
+    y = constrain(y, 0, 239);
+
+    if (now - lastBtnTime > 220) {
+      lastBtnTime = now;
+
+      // 頂部進度條區域：點擊重置演講計時器
+      if (y < 38 && x >= 44) {
+        sessionStartTime = now;
+        drawTimerBar();
+        beep(1500, 25);
+      }
+      // 中間左右翻頁區
+      else if (y >= 40 && y <= 182 && bleConnected) {
+        if (x < 126) {
+          // 上一頁
+          drawPrevButton(true);
+          sendKey(HID_KEY_LEFT_ARROW);
+          beep(1000, 20);
+          delay(80);
+          drawPrevButton(false);
+        } else {
+          // 下一頁
+          drawNextButton(true);
+          sendKey(HID_KEY_RIGHT_ARROW);
+          beep(1350, 20);
+          delay(80);
+          drawNextButton(false);
+        }
+      }
+      // 底部工具區
+      else if (y > 184 && bleConnected) {
+        if (x < 108) {
+          // 開始放映 (F5)
+          blackScreenActive = false;
+          drawBottomTools(1);
+          sendKey(HID_KEY_F5);
+          beep(1400, 30);
+          delay(100);
+          drawBottomTools(0);
+        } else if (x < 212) {
+          // 黑屏切換 (B)
+          blackScreenActive = !blackScreenActive;
+          drawBottomTools(2);
+          sendKey(HID_KEY_B);
+          beep(1150, 25);
+          delay(100);
+          drawBottomTools(0);
+        } else {
+          // 退出放映 (ESC)
+          blackScreenActive = false;
+          drawBottomTools(3);
+          sendKey(HID_KEY_ESC);
+          beep(850, 35);
+          delay(100);
+          drawBottomTools(0);
+        }
+      }
+    }
+  }
+}
