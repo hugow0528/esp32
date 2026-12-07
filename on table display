@@ -1,0 +1,971 @@
+#include <Arduino.h>
+#include <SPI.h>
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <Preferences.h>
+#include <time.h>
+#include <sys/time.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_ILI9341.h>
+#include <XPT2046_Touchscreen.h>
+
+// ==========================================
+// 1. 預設 Wi-Fi 與目標日期設定
+// ==========================================
+const char* DEFAULT_SSID = "ccckyc_t";
+const char* DEFAULT_PASS = "AI_edu2021";
+const char* HKO_URL      = "https://data.weather.gov.hk/weatherAPI/opendata/weather.php?dataType=rhrread&lang=en";
+
+// DSE 開考日期：2027 年 4 月 8 日 00:00:00 (HKT UTC+8)
+const time_t DSE_TARGET_EPOCH = 1807113600;
+
+// 自動天氣更新間隔：15 分鐘
+const unsigned long WEATHER_INTERVAL = 900000UL;
+
+// CYD 螢幕 SPI 腳位 (HSPI)
+#define TFT_CS   15
+#define TFT_DC    2
+#define TFT_MOSI 13
+#define TFT_CLK  14
+#define TFT_MISO 12
+#define TFT_BL   21
+
+// CYD 觸控 SPI 腳位 (VSPI)
+#define XPT2046_IRQ  36
+#define XPT2046_MOSI 32
+#define XPT2046_MISO 39
+#define XPT2046_CLK  25
+#define XPT2046_CS   33
+
+#define SPEAKER_PIN  26
+
+SPIClass tftSPI = SPIClass(HSPI);
+SPIClass touchSPI = SPIClass(VSPI);
+
+Adafruit_ILI9341 tft = Adafruit_ILI9341(&tftSPI, TFT_DC, TFT_CS, -1);
+XPT2046_Touchscreen ts(XPT2046_CS, XPT2046_IRQ);
+Preferences prefs;
+
+// ==========================================
+// 現代亮色 Bento 調色盤 (RGB565)
+// ==========================================
+#define C_BG          0xF7BE // 珍珠白底色
+#define C_CARD        0xFFFF // 純白卡片
+#define C_BORDER      0xDEFB // 淺灰邊框
+#define C_TEXT_MAIN   0x18E3 // 深炭黑主字
+#define C_TEXT_SUB    0x6B4D // 霧灰副標
+
+#define C_BLUE_BG     0xEFFD // 淺天藍卡片底
+#define C_BLUE        0x03DF // 活力亮藍
+#define C_GREEN_BG    0xE7FA // 淺薄荷綠底
+#define C_GREEN       0x0547 // 翡翠綠
+#define C_RED_BG      0xFEEE // 淺珊瑚粉底
+#define C_RED         0xE186 // 醒目珊瑚紅
+#define C_ORANGE      0xF380 // 暖陽橙
+
+enum TabMode { TAB_DASH = 0, TAB_TIMER = 1, TAB_COUNTDOWN = 2, TAB_WIFI = 3 };
+TabMode currentTab = TAB_DASH;
+
+// Wi-Fi 儲存與掃描狀態
+String savedSSID = "";
+String savedPASS = "";
+String tempStr   = "--";
+String humStr    = "--";
+bool isOnlineSyncing = false;
+unsigned long lastWeatherSync = 0;
+
+// Wi-Fi 頁面子模式 (0=掃描列表, 1=虛擬鍵盤輸入密碼)
+int wifiSubMode = 0;
+String scannedSSIDs[5];
+int scannedRSSI[5];
+int scannedCount = 0;
+String selectedSSID = "";
+String inputPass = "";
+int kbPage = 0; // 0=小寫, 1=大寫, 2=數字與符號
+
+// 時鐘局部重繪緩存
+int prevHour12 = -1, prevMin = -1, prevSec = -1, prevPM = -1, prevDay = -1;
+
+// 正計時 Timer 變數
+bool swRunning = false;
+unsigned long swStartMillis = 0;
+unsigned long swElapsed = 0;
+unsigned long lastSwDraw = 0;
+String prevSwText = "";
+
+// 倒數計時 Countdown 變數
+bool cdRunning = false;
+unsigned long cdDurationMs = 25 * 60 * 1000UL;
+unsigned long cdRemainingMs = 25 * 60 * 1000UL;
+unsigned long cdLastTick = 0;
+unsigned long lastCdDraw = 0;
+bool cdFinishedAlarm = false;
+String prevCdText = "";
+
+unsigned long lastTouch = 0;
+
+void beep(int freq, int duration) {
+  tone(SPEAKER_PIN, freq, duration);
+}
+
+// ==========================================
+// 底部四分頁膠囊導航欄
+// ==========================================
+void drawNavBar() {
+  tft.fillRect(0, 198, 320, 42, C_BG);
+  tft.drawFastHLine(6, 198, 308, C_BORDER);
+
+  const char* labels[4] = {"HOME", "TIMER", "COUNT", "WI-FI"};
+  for (int i = 0; i < 4; i++) {
+    int x = 6 + i * 78;
+    int w = 74;
+    int y = 204;
+    int h = 30;
+    bool active = (currentTab == i);
+
+    tft.fillRoundRect(x, y, w, h, 8, active ? C_TEXT_MAIN : C_CARD);
+    if (!active) tft.drawRoundRect(x, y, w, h, 8, C_BORDER);
+
+    tft.setTextColor(active ? C_CARD : C_TEXT_SUB);
+    tft.setTextSize(1);
+    int tw = strlen(labels[i]) * 6;
+    tft.setCursor(x + (w - tw) / 2, y + 11);
+    tft.print(labels[i]);
+  }
+}
+
+// ==========================================
+// 畫面 1：HOME (Bento 卡片主頁)
+// ==========================================
+void drawWeatherCard() {
+  tft.fillRoundRect(8, 122, 148, 70, 10, C_BLUE_BG);
+  tft.drawRoundRect(8, 122, 148, 70, 10, 0xB6DF);
+
+  tft.fillCircle(20, 134, 3, C_BLUE);
+  tft.setTextColor(C_BLUE);
+  tft.setTextSize(1);
+  tft.setCursor(28, 130);
+  tft.print("YUEN LONG");
+
+  tft.setTextColor(C_TEXT_MAIN);
+  tft.setTextSize(3);
+  tft.setCursor(16, 152);
+  tft.print(tempStr);
+  tft.setTextSize(2);
+  tft.setTextColor(C_BLUE);
+  tft.print("C");
+
+  tft.setTextColor(C_TEXT_MAIN);
+  tft.setTextSize(3);
+  tft.setCursor(86, 152);
+  tft.print(humStr);
+  tft.setTextSize(2);
+  tft.setTextColor(C_GREEN);
+  tft.print("%");
+}
+
+void drawDseCard(int daysLeft) {
+  tft.fillRoundRect(164, 122, 148, 70, 10, C_RED_BG);
+  tft.drawRoundRect(164, 122, 148, 70, 10, 0xF5B6);
+
+  tft.fillCircle(176, 134, 3, C_RED);
+  tft.setTextColor(C_RED);
+  tft.setTextSize(1);
+  tft.setCursor(184, 130);
+  tft.print("2027 DSE");
+
+  tft.setTextColor(C_RED);
+  tft.setTextSize(4);
+  tft.setCursor(174, 148);
+  if (daysLeft >= 0) tft.print(daysLeft);
+  else tft.print("---");
+
+  tft.setTextColor(C_TEXT_SUB);
+  tft.setTextSize(1);
+  tft.setCursor(268, 170);
+  tft.print("DAYS");
+}
+
+void drawDashboardStatic() {
+  tft.fillRect(0, 0, 320, 198, C_BG);
+
+  tft.fillRoundRect(8, 6, 304, 26, 8, C_CARD);
+  tft.drawRoundRect(8, 6, 304, 26, 8, C_BORDER);
+  tft.fillCircle(298, 19, 4, isOnlineSyncing ? C_ORANGE : C_GREEN);
+
+  tft.fillRoundRect(8, 38, 304, 78, 12, C_CARD);
+  tft.drawRoundRect(8, 38, 304, 78, 12, C_BORDER);
+
+  drawWeatherCard();
+  drawDseCard(-1);
+
+  prevHour12 = -1; prevMin = -1; prevSec = -1; prevPM = -1; prevDay = -1;
+}
+
+void updateDashboardClock() {
+  struct tm timeinfo;
+  if (!getLocalTime(&timeinfo, 10)) {
+    if (prevSec != -2) {
+      prevSec = -2;
+      tft.setTextColor(C_TEXT_SUB);
+      tft.setTextSize(2);
+      tft.setCursor(65, 68);
+      tft.print("Syncing Clock...");
+    }
+    return;
+  }
+
+  if (timeinfo.tm_mday != prevDay) {
+    prevDay = timeinfo.tm_mday;
+    const char* wdays[7] = {"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"};
+    char dBuf[24];
+    snprintf(dBuf, sizeof(dBuf), "%04d-%02d-%02d   %s",
+             timeinfo.tm_year + 1900, timeinfo.tm_mon + 1, timeinfo.tm_mday, wdays[timeinfo.tm_wday]);
+
+    tft.fillRect(16, 10, 260, 18, C_CARD);
+    tft.setTextColor(C_TEXT_MAIN);
+    tft.setTextSize(2);
+    tft.setCursor(18, 12);
+    tft.print(dBuf);
+
+    time_t nowEpoch;
+    time(&nowEpoch);
+    long diffSec = (long)(DSE_TARGET_EPOCH - nowEpoch);
+    int daysLeft = (diffSec > 0) ? (int)((diffSec + 86399) / 86400) : 0;
+    drawDseCard(daysLeft);
+  }
+
+  int hour24 = timeinfo.tm_hour;
+  int isPM   = (hour24 >= 12) ? 1 : 0;
+  int hour12 = hour24 % 12;
+  if (hour12 == 0) hour12 = 12;
+
+  if (hour12 != prevHour12 || timeinfo.tm_min != prevMin) {
+    prevHour12 = hour12;
+    prevMin    = timeinfo.tm_min;
+    char hmBuf[8];
+    snprintf(hmBuf, sizeof(hmBuf), "%02d:%02d", hour12, timeinfo.tm_min);
+
+    tft.fillRect(18, 52, 188, 50, C_CARD);
+    tft.setTextColor(C_TEXT_MAIN);
+    tft.setTextSize(6);
+    tft.setCursor(22, 56);
+    tft.print(hmBuf);
+  }
+
+  if (isPM != prevPM) {
+    prevPM = isPM;
+    tft.fillRoundRect(222, 48, 72, 24, 6, isPM ? C_ORANGE : C_BLUE);
+    tft.setTextColor(C_CARD);
+    tft.setTextSize(2);
+    tft.setCursor(246, 53);
+    tft.print(isPM ? "PM" : "AM");
+  }
+
+  if (timeinfo.tm_sec != prevSec) {
+    prevSec = timeinfo.tm_sec;
+    char sBuf[6];
+    snprintf(sBuf, sizeof(sBuf), ":%02d", timeinfo.tm_sec);
+
+    tft.fillRect(222, 78, 74, 28, C_CARD);
+    tft.setTextColor(C_TEXT_SUB);
+    tft.setTextSize(3);
+    tft.setCursor(228, 82);
+    tft.print(sBuf);
+  }
+}
+
+// ==========================================
+// 畫面 2：TIMER (正計時秒錶)
+// ==========================================
+void drawTimerStatic() {
+  tft.fillRect(0, 0, 320, 198, C_BG);
+
+  tft.setTextColor(C_TEXT_MAIN);
+  tft.setTextSize(2);
+  tft.setCursor(14, 14);
+  tft.print("STOPWATCH");
+
+  tft.fillRoundRect(216, 10, 92, 22, 11, swRunning ? C_GREEN_BG : C_CARD);
+  tft.drawRoundRect(216, 10, 92, 22, 11, swRunning ? C_GREEN : C_BORDER);
+  tft.setTextColor(swRunning ? C_GREEN : C_TEXT_SUB);
+  tft.setTextSize(1);
+  tft.setCursor(238, 17);
+  tft.print(swRunning ? "RUNNING" : "READY");
+
+  tft.fillRoundRect(12, 40, 296, 84, 12, C_CARD);
+  tft.drawRoundRect(12, 40, 296, 84, 12, C_BORDER);
+
+  tft.fillRoundRect(12, 134, 144, 52, 10, swRunning ? C_ORANGE : C_GREEN);
+  tft.setTextColor(C_CARD);
+  tft.setTextSize(2);
+  tft.setCursor(54, 152);
+  tft.print(swRunning ? "PAUSE" : "START");
+
+  tft.fillRoundRect(164, 134, 144, 52, 10, C_CARD);
+  tft.drawRoundRect(164, 134, 144, 52, 10, C_BORDER);
+  tft.setTextColor(C_TEXT_MAIN);
+  tft.setTextSize(2);
+  tft.setCursor(206, 152);
+  tft.print("RESET");
+
+  prevSwText = "";
+  lastSwDraw = 0;
+}
+
+void updateTimerDisplay() {
+  unsigned long now = millis();
+  if (now - lastSwDraw < 80 && lastSwDraw != 0) return;
+  lastSwDraw = now;
+
+  unsigned long totalMs = swElapsed + (swRunning ? (now - swStartMillis) : 0);
+  unsigned long mins = (totalMs / 60000) % 100;
+  unsigned long secs = (totalMs / 1000) % 60;
+  unsigned long tenths = (totalMs % 1000) / 100;
+
+  char buf[16];
+  snprintf(buf, sizeof(buf), "%02lu:%02lu.%lu", mins, secs, tenths);
+  String curText = String(buf);
+
+  if (curText != prevSwText) {
+    prevSwText = curText;
+    tft.fillRect(24, 58, 272, 48, C_CARD);
+    tft.setTextColor(C_TEXT_MAIN);
+    tft.setTextSize(5);
+    tft.setCursor(42, 64);
+    tft.print(buf);
+  }
+}
+
+// ==========================================
+// 畫面 3：COUNTDOWN (含上下箭嘴微調計時器)
+// ==========================================
+void drawArrowButton(int x, int y, int w, int h, bool isUp) {
+  tft.fillRoundRect(x, y, w, h, 8, C_BLUE_BG);
+  tft.drawRoundRect(x, y, w, h, 8, C_BLUE);
+  int cx = x + w / 2;
+  int cy = y + h / 2;
+  if (isUp) {
+    tft.fillTriangle(cx, cy - 7, cx - 9, cy + 6, cx + 9, cy + 6, C_BLUE);
+  } else {
+    tft.fillTriangle(cx, cy + 7, cx - 9, cy - 6, cx + 9, cy - 6, C_BLUE);
+  }
+}
+
+void drawCountdownStatic() {
+  tft.fillRect(0, 0, 320, 198, C_BG);
+
+  tft.setTextColor(C_TEXT_MAIN);
+  tft.setTextSize(2);
+  tft.setCursor(14, 12);
+  tft.print("FOCUS TIMER");
+
+  uint16_t badgeBg = cdFinishedAlarm ? C_RED_BG : (cdRunning ? C_GREEN_BG : C_CARD);
+  uint16_t badgeFg = cdFinishedAlarm ? C_RED : (cdRunning ? C_GREEN : C_TEXT_SUB);
+  const char* badgeTxt = cdFinishedAlarm ? "TIME UP!" : (cdRunning ? "FOCUSING" : "SET TIME");
+
+  tft.fillRoundRect(216, 8, 92, 22, 11, badgeBg);
+  tft.drawRoundRect(216, 8, 92, 22, 11, badgeFg);
+  tft.setTextColor(badgeFg);
+  tft.setTextSize(1);
+  tft.setCursor(236, 15);
+  tft.print(badgeTxt);
+
+  // 中央倒數白卡 (左側顯示 MM:SS，右側擺放上下箭嘴)
+  tft.fillRoundRect(12, 36, 232, 64, 12, cdFinishedAlarm ? C_RED_BG : C_CARD);
+  tft.drawRoundRect(12, 36, 232, 64, 12, cdFinishedAlarm ? C_RED : C_BORDER);
+
+  // 右側上下箭嘴按鈕 (+1m / -1m)
+  drawArrowButton(250, 36, 58, 30, true);  // 上箭嘴 (y: 36..66)
+  drawArrowButton(250, 70, 58, 30, false); // 下箭嘴 (y: 70..100)
+
+  // 預設快捷按鈕 (+5m / 25m / 45m)
+  const char* presets[3] = {"+5m", "25m", "45m"};
+  for (int i = 0; i < 3; i++) {
+    int bx = 12 + i * 100;
+    tft.fillRoundRect(bx, 106, 96, 30, 8, C_CARD);
+    tft.drawRoundRect(bx, 106, 96, 30, 8, C_BORDER);
+    tft.setTextColor(C_TEXT_MAIN);
+    tft.setTextSize(2);
+    tft.setCursor(bx + 30, 113);
+    tft.print(presets[i]);
+  }
+
+  // START / PAUSE 大按鈕
+  tft.fillRoundRect(12, 142, 144, 46, 10, cdRunning ? C_ORANGE : C_GREEN);
+  tft.setTextColor(C_CARD);
+  tft.setTextSize(2);
+  tft.setCursor(54, 157);
+  tft.print(cdRunning ? "PAUSE" : "START");
+
+  // RESET 大按鈕
+  tft.fillRoundRect(164, 142, 144, 46, 10, C_CARD);
+  tft.drawRoundRect(164, 142, 144, 46, 10, C_BORDER);
+  tft.setTextColor(C_TEXT_MAIN);
+  tft.setTextSize(2);
+  tft.setCursor(206, 157);
+  tft.print("RESET");
+
+  prevCdText = "";
+  lastCdDraw = 0;
+}
+
+void updateCountdownDisplay() {
+  unsigned long now = millis();
+  if (now - lastCdDraw < 150 && lastCdDraw != 0) return;
+  lastCdDraw = now;
+
+  unsigned long totalSecs = (cdRemainingMs + 999) / 1000;
+  unsigned long mins = totalSecs / 60;
+  unsigned long secs = totalSecs % 60;
+
+  char buf[12];
+  snprintf(buf, sizeof(buf), "%02lu:%02lu", mins, secs);
+  String curText = String(buf);
+
+  if (curText != prevCdText) {
+    prevCdText = curText;
+    uint16_t cardBg = cdFinishedAlarm ? C_RED_BG : C_CARD;
+    tft.fillRect(24, 42, 208, 52, cardBg);
+    tft.setTextColor(cdFinishedAlarm ? C_RED : C_TEXT_MAIN);
+    tft.setTextSize(6);
+    tft.setCursor(38, 47);
+    tft.print(buf);
+  }
+}
+
+// ==========================================
+// 畫面 4：WI-FI 掃描與觸控虛擬鍵盤設定
+// ==========================================
+const char* KB_ROWS[3][3] = {
+  {"qwertyuiop", "asdfghjkl", "zxcvbnm_-."},
+  {"QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM_@!"},
+  {"1234567890", "-/:;()$&@#", ".,?!'\"+*=%"}
+};
+
+void drawWifiScanScreen() {
+  wifiSubMode = 0;
+  tft.fillRect(0, 0, 320, 198, C_BG);
+
+  // 頂部標題 + SCAN + DEFAULT 按鈕
+  tft.setTextColor(C_TEXT_MAIN);
+  tft.setTextSize(2);
+  tft.setCursor(10, 12);
+  tft.print("WI-FI");
+
+  // DEFAULT 還原預設 ccckyc_t 按鈕
+  tft.fillRoundRect(148, 6, 84, 26, 6, C_CARD);
+  tft.drawRoundRect(148, 6, 84, 26, 6, C_BORDER);
+  tft.setTextColor(C_TEXT_SUB);
+  tft.setTextSize(1);
+  tft.setCursor(168, 15);
+  tft.print("DEFAULT");
+
+  // SCAN 掃描按鈕
+  tft.fillRoundRect(238, 6, 74, 26, 6, C_BLUE);
+  tft.setTextColor(C_CARD);
+  tft.setTextSize(1);
+  tft.setCursor(263, 15);
+  tft.print("SCAN");
+
+  // 目前已儲存 Wi-Fi 提示條
+  tft.setTextColor(C_TEXT_SUB);
+  tft.setTextSize(1);
+  tft.setCursor(10, 38);
+  tft.print("Saved: ");
+  tft.setTextColor(C_BLUE);
+  tft.print(savedSSID);
+
+  // 顯示掃描結果列表 (最多 5 個)
+  if (scannedCount == 0) {
+    tft.fillRoundRect(10, 54, 300, 134, 8, C_CARD);
+    tft.drawRoundRect(10, 54, 300, 134, 8, C_BORDER);
+    tft.setTextColor(C_TEXT_SUB);
+    tft.setTextSize(1);
+    tft.setCursor(65, 115);
+    tft.print("Tap 'SCAN' to search nearby Wi-Fi");
+  } else {
+    for (int i = 0; i < scannedCount; i++) {
+      int ry = 52 + i * 28;
+      bool isSaved = (scannedSSIDs[i] == savedSSID);
+      tft.fillRoundRect(10, ry, 300, 24, 6, isSaved ? C_BLUE_BG : C_CARD);
+      tft.drawRoundRect(10, ry, 300, 24, 6, isSaved ? C_BLUE : C_BORDER);
+
+      tft.setTextColor(C_TEXT_MAIN);
+      tft.setTextSize(1);
+      tft.setCursor(18, ry + 8);
+      String dispName = scannedSSIDs[i];
+      if (dispName.length() > 28) dispName = dispName.substring(0, 28) + "..";
+      tft.print(dispName);
+
+      // 訊號強度
+      tft.setTextColor(C_GREEN);
+      tft.setCursor(255, ry + 8);
+      tft.print(scannedRSSI[i]);
+      tft.print("dB");
+    }
+  }
+}
+
+void performWifiScan() {
+  tft.fillRoundRect(10, 54, 300, 134, 8, C_CARD);
+  tft.drawRoundRect(10, 54, 300, 134, 8, C_BLUE);
+  tft.setTextColor(C_BLUE);
+  tft.setTextSize(2);
+  tft.setCursor(65, 110);
+  tft.print("Scanning Wi-Fi...");
+
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect(true);
+  delay(100);
+
+  int n = WiFi.scanNetworks();
+  scannedCount = 0;
+  for (int i = 0; i < n && scannedCount < 5; i++) {
+    String ssid = WiFi.SSID(i);
+    if (ssid.length() > 0) {
+      // 去除重複名稱
+      bool dup = false;
+      for (int j = 0; j < scannedCount; j++) {
+        if (scannedSSIDs[j] == ssid) dup = true;
+      }
+      if (!dup) {
+        scannedSSIDs[scannedCount] = ssid;
+        scannedRSSI[scannedCount] = WiFi.RSSI(i);
+        scannedCount++;
+      }
+    }
+  }
+  WiFi.scanDelete();
+  WiFi.mode(WIFI_OFF);
+
+  drawWifiScanScreen();
+}
+
+void drawWifiKeyboard() {
+  wifiSubMode = 1;
+  tft.fillRect(0, 0, 320, 198, C_BG);
+
+  // 頂部：已選 SSID + 取消返回掣
+  tft.setTextColor(C_BLUE);
+  tft.setTextSize(1);
+  tft.setCursor(8, 8);
+  tft.print("SSID: ");
+  tft.setTextColor(C_TEXT_MAIN);
+  String s = selectedSSID;
+  if (s.length() > 26) s = s.substring(0, 26) + "..";
+  tft.print(s);
+
+  tft.fillRoundRect(256, 3, 58, 20, 5, C_CARD);
+  tft.drawRoundRect(256, 3, 58, 20, 5, C_BORDER);
+  tft.setTextColor(C_TEXT_SUB);
+  tft.setCursor(268, 9);
+  tft.print("BACK");
+
+  // 密碼輸入框
+  tft.fillRoundRect(6, 26, 308, 28, 6, C_CARD);
+  tft.drawRoundRect(6, 26, 308, 28, 6, C_BLUE);
+  tft.setTextColor(C_TEXT_MAIN);
+  tft.setTextSize(2);
+  tft.setCursor(12, 32);
+  String showPass = inputPass;
+  if (showPass.length() > 22) showPass = showPass.substring(showPass.length() - 22);
+  tft.print(showPass);
+  tft.setTextColor(C_BLUE);
+  tft.print("_");
+
+  // 繪製三行虛擬鍵盤 (y: 58..162)
+  for (int r = 0; r < 3; r++) {
+    const char* rowChars = KB_ROWS[kbPage][r];
+    int len = strlen(rowChars);
+    int keyW = 30;
+    int startX = (320 - len * (keyW + 2)) / 2;
+    int ky = 58 + r * 35;
+
+    for (int c = 0; c < len; c++) {
+      int kx = startX + c * (keyW + 2);
+      tft.fillRoundRect(kx, ky, keyW, 31, 4, C_CARD);
+      tft.drawRoundRect(kx, ky, keyW, 31, 4, C_BORDER);
+      tft.setTextColor(C_TEXT_MAIN);
+      tft.setTextSize(2);
+      tft.setCursor(kx + 9, ky + 8);
+      tft.print(rowChars[c]);
+    }
+  }
+
+  // 第四行功能鍵：切換大小寫/數字 | 空格 | DEL | CONNECT
+  int y4 = 163;
+  // 1) 模式切換掣 (abc / ABC / 123)
+  tft.fillRoundRect(6, y4, 62, 30, 5, C_BLUE_BG);
+  tft.drawRoundRect(6, y4, 62, 30, 5, C_BLUE);
+  tft.setTextColor(C_BLUE);
+  tft.setTextSize(1);
+  tft.setCursor(22, y4 + 11);
+  tft.print(kbPage == 0 ? "ABC" : (kbPage == 1 ? "123" : "abc"));
+
+  // 2) SPACE 空格掣
+  tft.fillRoundRect(72, y4, 76, 30, 5, C_CARD);
+  tft.drawRoundRect(72, y4, 76, 30, 5, C_BORDER);
+  tft.setTextColor(C_TEXT_SUB);
+  tft.setCursor(95, y4 + 11);
+  tft.print("SPACE");
+
+  // 3) DEL 退格掣
+  tft.fillRoundRect(152, y4, 64, 30, 5, C_RED_BG);
+  tft.drawRoundRect(152, y4, 64, 30, 5, C_RED);
+  tft.setTextColor(C_RED);
+  tft.setCursor(175, y4 + 11);
+  tft.print("DEL");
+
+  // 4) CONNECT 儲存並連線掣
+  tft.fillRoundRect(220, y4, 94, 30, 5, C_GREEN);
+  tft.setTextColor(C_CARD);
+  tft.setCursor(246, y4 + 11);
+  tft.print("CONNECT");
+}
+
+// ==========================================
+// 網絡同步天氣與 NTP 時間 (抓完即斷線)
+// ==========================================
+bool parseHKOJson(const String& payload) {
+  int ylIdx = payload.indexOf("Yuen Long Park");
+  if (ylIdx != -1) {
+    int valKey = payload.indexOf("\"value\":", ylIdx);
+    if (valKey != -1) {
+      int start = valKey + 8;
+      int end = payload.indexOf(",", start);
+      if (end == -1) end = payload.indexOf("}", start);
+      String t = payload.substring(start, end);
+      t.trim();
+      if (t.length() > 0 && t.length() <= 4) tempStr = t;
+    }
+  }
+
+  int humBlock = payload.indexOf("\"humidity\":");
+  if (humBlock != -1) {
+    int valKey = payload.indexOf("\"value\":", humBlock);
+    if (valKey != -1) {
+      int start = valKey + 8;
+      int end = payload.indexOf(",", start);
+      if (end == -1) end = payload.indexOf("}", start);
+      String h = payload.substring(start, end);
+      h.trim();
+      if (h.length() > 0 && h.length() <= 3) humStr = h;
+    }
+  }
+  return (tempStr != "--");
+}
+
+bool syncWeatherAndTime() {
+  isOnlineSyncing = true;
+  if (currentTab == TAB_DASH) {
+    tft.fillCircle(298, 19, 4, C_ORANGE);
+    tft.fillRoundRect(8, 122, 148, 70, 10, C_BLUE_BG);
+    tft.drawRoundRect(8, 122, 148, 70, 10, C_BLUE);
+    tft.setTextColor(C_BLUE);
+    tft.setTextSize(1);
+    tft.setCursor(32, 154);
+    tft.print("Connecting...");
+  }
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(savedSSID.c_str(), savedPASS.c_str());
+
+  int retry = 0;
+  while (WiFi.status() != WL_CONNECTED && retry < 25) {
+    delay(400);
+    retry++;
+  }
+
+  bool success = false;
+  if (WiFi.status() == WL_CONNECTED) {
+    success = true;
+    configTime(28800, 0, "pool.ntp.org", "time.windows.com");
+    struct tm timeinfo;
+    getLocalTime(&timeinfo, 4000);
+
+    HTTPClient http;
+    if (http.begin(HKO_URL)) {
+      int httpCode = http.GET();
+      if (httpCode == HTTP_CODE_OK) {
+        String payload = http.getString();
+        parseHKOJson(payload);
+      }
+      http.end();
+    }
+  }
+
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+  isOnlineSyncing = false;
+  lastWeatherSync = millis();
+
+  if (currentTab == TAB_DASH) {
+    tft.fillCircle(298, 19, 4, success ? C_GREEN : C_RED);
+    drawWeatherCard();
+    prevDay = -1;
+    updateDashboardClock();
+  }
+  return success;
+}
+
+void switchTab(TabMode newTab) {
+  currentTab = newTab;
+  beep(1150, 20);
+  drawNavBar();
+  if (currentTab == TAB_DASH) {
+    drawDashboardStatic();
+    updateDashboardClock();
+  } else if (currentTab == TAB_TIMER) {
+    drawTimerStatic();
+    updateTimerDisplay();
+  } else if (currentTab == TAB_COUNTDOWN) {
+    drawCountdownStatic();
+    updateCountdownDisplay();
+  } else if (currentTab == TAB_WIFI) {
+    drawWifiScanScreen();
+  }
+}
+
+void setup() {
+  pinMode(TFT_BL, OUTPUT);
+  digitalWrite(TFT_BL, HIGH);
+
+  // 讀取已儲存嘅 Wi-Fi（如果從未設定過，自動保留預設 ccckyc_t）
+  prefs.begin("cyd_wifi", false);
+  savedSSID = prefs.getString("ssid", DEFAULT_SSID);
+  savedPASS = prefs.getString("pass", DEFAULT_PASS);
+
+  tftSPI.begin(TFT_CLK, TFT_MISO, TFT_MOSI, TFT_CS);
+  tft.begin(40000000);
+  tft.setRotation(1); // 橫屏 320x240
+  tft.fillScreen(C_BG);
+
+  touchSPI.begin(XPT2046_CLK, XPT2046_MISO, XPT2046_MOSI, XPT2046_CS);
+  ts.begin(touchSPI);
+  ts.setRotation(1);
+
+  drawNavBar();
+  drawDashboardStatic();
+  syncWeatherAndTime();
+}
+
+void loop() {
+  unsigned long now = millis();
+
+  // 1. 背景倒數計時邏輯
+  if (cdRunning) {
+    unsigned long dt = now - cdLastTick;
+    cdLastTick = now;
+    if (cdRemainingMs > dt) {
+      cdRemainingMs -= dt;
+    } else {
+      cdRemainingMs = 0;
+      cdRunning = false;
+      cdFinishedAlarm = true;
+      beep(1500, 500);
+      if (currentTab == TAB_COUNTDOWN) drawCountdownStatic();
+    }
+  } else {
+    cdLastTick = now;
+  }
+
+  // 2. 每 15 分鐘自動更新天氣與校時
+  if (now - lastWeatherSync >= WEATHER_INTERVAL) {
+    syncWeatherAndTime();
+  }
+
+  // 3. 更新當前分頁動態數值
+  if (currentTab == TAB_DASH) {
+    updateDashboardClock();
+  } else if (currentTab == TAB_TIMER) {
+    updateTimerDisplay();
+  } else if (currentTab == TAB_COUNTDOWN) {
+    updateCountdownDisplay();
+  }
+
+  // 4. 觸控事件處理
+  if (ts.tirqTouched() && ts.touched()) {
+    if (now - lastTouch > 200) {
+      lastTouch = now;
+      TS_Point p = ts.getPoint();
+      int x = map(p.x, 200, 3700, 0, 320);
+      int y = map(p.y, 240, 3800, 0, 240);
+
+      // 底部四分頁導航欄
+      if (y >= 198) {
+        if (x < 82) switchTab(TAB_DASH);
+        else if (x < 160) switchTab(TAB_TIMER);
+        else if (x < 238) switchTab(TAB_COUNTDOWN);
+        else switchTab(TAB_WIFI);
+        return;
+      }
+
+      // ------------------------------------
+      // 分頁 1：HOME
+      // ------------------------------------
+      if (currentTab == TAB_DASH) {
+        if (x >= 8 && x <= 156 && y >= 120 && y <= 194) {
+          beep(1000, 20);
+          syncWeatherAndTime();
+        }
+      }
+      // ------------------------------------
+      // 分頁 2：TIMER
+      // ------------------------------------
+      else if (currentTab == TAB_TIMER) {
+        if (y >= 130 && y <= 190) {
+          if (x < 160) {
+            if (!swRunning) { swRunning = true; swStartMillis = now; }
+            else { swElapsed += (now - swStartMillis); swRunning = false; }
+            beep(1200, 25);
+            drawTimerStatic();
+            updateTimerDisplay();
+          } else {
+            swRunning = false; swElapsed = 0;
+            beep(800, 30);
+            drawTimerStatic();
+            updateTimerDisplay();
+          }
+        }
+      }
+      // ------------------------------------
+      // 分頁 3：COUNTDOWN (含上下箭嘴微調)
+      // ------------------------------------
+      else if (currentTab == TAB_COUNTDOWN) {
+        cdFinishedAlarm = false;
+        // 右側上下箭嘴區域 (x: 248..312, y: 34..102)
+        if (x >= 248 && y >= 34 && y <= 102) {
+          cdRunning = false;
+          if (y < 68) {
+            // 上箭嘴：加 1 分鐘 (上限 99 分鐘)
+            cdDurationMs += 60 * 1000UL;
+            if (cdDurationMs > 99 * 60 * 1000UL) cdDurationMs = 60 * 1000UL;
+            beep(1300, 20);
+          } else {
+            // 下箭嘴：減 1 分鐘 (下限 1 分鐘)
+            if (cdDurationMs > 60 * 1000UL) cdDurationMs -= 60 * 1000UL;
+            else cdDurationMs = 99 * 60 * 1000UL;
+            beep(950, 20);
+          }
+          cdRemainingMs = cdDurationMs;
+          drawCountdownStatic();
+          updateCountdownDisplay();
+        }
+        // 預設快捷按鈕 (+5m / 25m / 45m)
+        else if (y >= 104 && y <= 138) {
+          cdRunning = false;
+          if (x < 110) {
+            cdDurationMs += 5 * 60 * 1000UL;
+            if (cdDurationMs > 99 * 60 * 1000UL) cdDurationMs = 5 * 60 * 1000UL;
+          } else if (x < 210) {
+            cdDurationMs = 25 * 60 * 1000UL;
+          } else {
+            cdDurationMs = 45 * 60 * 1000UL;
+          }
+          cdRemainingMs = cdDurationMs;
+          beep(1100, 20);
+          drawCountdownStatic();
+          updateCountdownDisplay();
+        }
+        // START / RESET 按鈕
+        else if (y >= 140 && y <= 192) {
+          if (x < 160) {
+            if (cdRemainingMs == 0) cdRemainingMs = cdDurationMs;
+            cdRunning = !cdRunning;
+            cdLastTick = now;
+            beep(1200, 25);
+            drawCountdownStatic();
+            updateCountdownDisplay();
+          } else {
+            cdRunning = false;
+            cdRemainingMs = cdDurationMs;
+            beep(800, 30);
+            drawCountdownStatic();
+            updateCountdownDisplay();
+          }
+        }
+      }
+      // ------------------------------------
+      // 分頁 4：WI-FI 設定與虛擬鍵盤
+      // ------------------------------------
+      else if (currentTab == TAB_WIFI) {
+        if (wifiSubMode == 0) {
+          // 頂部 DEFAULT 還原預設 ccckyc_t
+          if (y <= 36 && x >= 145 && x <= 234) {
+            savedSSID = DEFAULT_SSID;
+            savedPASS = DEFAULT_PASS;
+            prefs.putString("ssid", savedSSID);
+            prefs.putString("pass", savedPASS);
+            beep(1200, 40);
+            drawWifiScanScreen();
+          }
+          // 頂部 SCAN 掃描按鈕
+          else if (y <= 36 && x >= 236) {
+            beep(1100, 25);
+            performWifiScan();
+          }
+          // 點擊掃描列表中的某個 Wi-Fi
+          else if (y >= 50 && scannedCount > 0) {
+            int idx = (y - 52) / 28;
+            if (idx >= 0 && idx < scannedCount) {
+              selectedSSID = scannedSSIDs[idx];
+              inputPass = (selectedSSID == savedSSID) ? savedPASS : "";
+              kbPage = 0;
+              beep(1100, 25);
+              drawWifiKeyboard();
+            }
+          }
+        } else {
+          // 虛擬鍵盤模式
+          // 1) 右上 BACK 返回掃描列表
+          if (y <= 25 && x >= 250) {
+            beep(900, 20);
+            drawWifiScanScreen();
+          }
+          // 2) 三行按鍵區 (y: 58..162)
+          else if (y >= 58 && y <= 162) {
+            int r = (y - 58) / 35;
+            if (r >= 0 && r < 3) {
+              const char* rowChars = KB_ROWS[kbPage][r];
+              int len = strlen(rowChars);
+              int keyW = 30;
+              int startX = (320 - len * (keyW + 2)) / 2;
+              int c = (x - startX) / (keyW + 2);
+              if (c >= 0 && c < len && inputPass.length() < 32) {
+                inputPass += rowChars[c];
+                beep(1250, 15);
+                drawWifiKeyboard();
+              }
+            }
+          }
+          // 3) 第四行功能鍵 (y: 163..195)
+          else if (y >= 163) {
+            if (x < 70) {
+              kbPage = (kbPage + 1) % 3;
+              beep(1050, 20);
+              drawWifiKeyboard();
+            } else if (x < 150) {
+              if (inputPass.length() < 32) inputPass += ' ';
+              beep(1150, 15);
+              drawWifiKeyboard();
+            } else if (x < 218) {
+              if (inputPass.length() > 0) inputPass.remove(inputPass.length() - 1);
+              beep(850, 20);
+              drawWifiKeyboard();
+            } else {
+              // 儲存並測試連線
+              savedSSID = selectedSSID;
+              savedPASS = inputPass;
+              prefs.putString("ssid", savedSSID);
+              prefs.putString("pass", savedPASS);
+              beep(1400, 40);
+              switchTab(TAB_DASH);
+              syncWeatherAndTime();
+            }
+          }
+        }
+      }
+    }
+  }
+}
